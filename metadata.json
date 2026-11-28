@@ -1,0 +1,6 @@
+{
+  "name": "VeroMart — Curated E-Commerce Marketplace",
+  "description": "Full-stack e-commerce storefront and admin command center with curated catalog, coupon engine, multi-step checkout, live milestone shipment tracking, customer verification, and transactional mailbox inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
