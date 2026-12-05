@@ -55,7 +55,7 @@ async function sendEmail({
     metadata,
   };
 
-  db.addEmail(emailRecord);
+  await db.addEmail(emailRecord);
 
   const transporter = getTransporter();
   const smtpUser = process.env.SMTP_USER?.trim();

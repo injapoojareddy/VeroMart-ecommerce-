@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { AlertTriangle, RotateCcw, ShieldCheck, SlidersHorizontal, Truck } from 'lucide-react';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
@@ -12,6 +13,7 @@ import { OrdersModal } from './components/OrdersModal.tsx';
 import { ProductCard } from './components/ProductCard.tsx';
 import { ProductModal } from './components/ProductModal.tsx';
 import { apiFetch, setAuthToken } from './lib/api.ts';
+import { auth } from './lib/firebase.ts';
 import type { CartItem, Category, DeliveryLocation, EmailRecord, Product, User } from './types.ts';
 
 export default function App() {
@@ -81,6 +83,18 @@ export default function App() {
 
   useEffect(() => {
     loadCatalog();
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) return;
+      try {
+        const token = await fbUser.getIdToken();
+        setAuthToken(token);
+        const res = await apiFetch<{ user: User }>('/api/auth/firebase-session', { method: 'POST' });
+        setUser(res.user);
+      } catch {
+        // Ignore if session sync fails
+      }
+    });
+    return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -154,10 +168,15 @@ export default function App() {
     });
   }
 
-  function handleLogout() {
+  async function handleLogout() {
     setAuthToken(null);
     setUser(null);
     setActiveView('store');
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore Firebase signOut error if signed in via password/demo
+    }
     notify('Signed out', 'success');
   }
 

@@ -10,6 +10,7 @@ export interface Address {
 
 export interface User {
   id: string;
+  uid?: string | null;
   name: string;
   email: string;
   salt: string;
@@ -47,7 +48,7 @@ export interface Product {
   categoryId: string;
   categoryName: string;
   price: number;
-  mrp?: number;
+  mrp?: number | null;
   stock: number;
   rating: number;
   reviewCount: number;
@@ -118,7 +119,7 @@ export interface Order {
   trackingNumber: string;
   deliveryPartner: string;
   trackingHistory: TrackingEvent[];
-  returnInfo?: ReturnInfo;
+  returnInfo?: ReturnInfo | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -129,7 +130,7 @@ export interface Payment {
   customerId: string;
   customerName: string;
   amount: number;
-  discount?: number;
+  discount?: number | null;
   coupon?: string | null;
   paymentMethod: string;
   gatewayRef: string;
@@ -157,23 +158,12 @@ export interface EmailRecord {
   status: 'sent' | 'logged';
   body: string;
   sentAt: string;
-  metadata?: Record<string, unknown>;
+  metadata?: Record<string, unknown> | null;
   deliveryInfo?: {
     service: string;
     messageId?: string;
     id?: string;
     error?: string;
     delivered: boolean;
-  };
-}
-
-export interface StoreData {
-  adminCredential: AdminCredential | null;
-  users: User[];
-  categories: Category[];
-  products: Product[];
-  orders: Order[];
-  payments: Payment[];
-  reviews: Review[];
-  emails: EmailRecord[];
+  } | null;
 }

@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { signInWithPopup } from 'firebase/auth';
 import { Eye, EyeOff, ShieldCheck, UserCheck, X } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api.ts';
+import { auth, googleAuthProvider } from '../lib/firebase.ts';
 import type { User } from '../types.ts';
 
 interface AuthModalProps {
@@ -14,14 +16,12 @@ export function AuthModal({ open, onClose, onAuthSuccess, onNotify }: AuthModalP
   const [tab, setTab] = useState<'login' | 'register' | 'admin'>('login');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Login / Register state
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [phone, setPhone] = useState('');
   const [city, setCity] = useState('Bengaluru');
 
-  // Admin bootstrap state
   const [adminStatus, setAdminStatus] = useState<{
     envManaged: boolean;
     claimed: boolean;
@@ -42,6 +42,26 @@ export function AuthModal({ open, onClose, onAuthSuccess, onNotify }: AuthModalP
   }, [open]);
 
   if (!open) return null;
+
+  async function handleGoogleSignIn() {
+    setSubmitting(true);
+    try {
+      const cred = await signInWithPopup(auth, googleAuthProvider);
+      const idToken = await cred.user.getIdToken();
+      setAuthToken(idToken);
+      const res = await apiFetch<{ user: User }>('/api/auth/firebase-session', {
+        method: 'POST',
+      });
+      onAuthSuccess(res.user);
+      onNotify(`Signed in with Google as ${res.user.name}`, 'success');
+      onClose();
+    } catch (err) {
+      setAuthToken(null);
+      onNotify(err instanceof Error ? err.message : 'Google Sign-In failed', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
@@ -144,6 +164,40 @@ export function AuthModal({ open, onClose, onAuthSuccess, onNotify }: AuthModalP
         </div>
 
         <div className="p-6 space-y-5">
+          {/* Google Sign-In via Firebase Auth */}
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={handleGoogleSignIn}
+            className="w-full inline-flex items-center justify-center gap-2.5 py-2.5 px-4 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors cursor-pointer"
+          >
+            <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.1.74-2.51 1.18-4.22 1.18-3.25 0-6.01-2.19-7-5.14H1.01v3.14C3.03 21.18 7.21 24 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5 14.03c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.17H1.01A11.97 11.97 0 0 0 0 11.67c0 1.93.46 3.76 1.01 5.5l3.99-3.14Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.21 0 3.03 2.82 1.01 6.83l3.99 3.14c.99-2.95 3.75-5.22 7-5.22Z"
+              />
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+
+          <div className="relative flex items-center">
+            <div className="flex-1 border-t border-slate-200" />
+            <span className="px-3 text-[11px] uppercase tracking-wider text-slate-400">or email</span>
+            <div className="flex-1 border-t border-slate-200" />
+          </div>
+
           {/* Mode Tabs */}
           <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg text-xs font-semibold">
             <button
@@ -310,7 +364,7 @@ export function AuthModal({ open, onClose, onAuthSuccess, onNotify }: AuthModalP
                 </div>
               </div>
               <p className="text-[11px] text-slate-500">
-                New accounts trigger a registration notice in the Mailbox and require Admin verification before placing orders.
+                New email accounts trigger a registration notice in the Mailbox and require Admin verification before placing orders.
               </p>
               <button
                 type="submit"

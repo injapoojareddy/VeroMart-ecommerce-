@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
+import { adminAuth } from '../src/lib/firebase-admin.ts';
 import { db } from './db.ts';
 import type { PublicUser, User } from './types.ts';
 
 const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
+const OWNER_ADMIN_EMAIL = 'injapooja@gmail.com';
 
 function getJwtSecret(): string {
   const configured = process.env.JWT_SECRET?.trim();
@@ -90,26 +92,46 @@ export function verifyToken(token: string): TokenPayload | null {
   }
 }
 
-export function authenticate(req: Request): User | null {
+export async function authenticate(req: Request): Promise<User | null> {
   const authHeader = req.headers['authorization'];
   if (!authHeader || typeof authHeader !== 'string') return null;
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
-  const payload = verifyToken(token);
-  if (!payload) return null;
+  if (!token) return null;
 
-  if (payload.role === 'admin' && payload.id === 'usr_admin') {
-    return {
-      id: 'usr_admin',
-      name: 'Store Administrator',
-      email: payload.email,
-      salt: '',
-      passwordHash: '',
-      role: 'admin',
-      status: 'approved',
-      createdAt: new Date().toISOString(),
-    };
+  // 1. Check custom session JWT (demo buyers, email/password accounts, admin claim)
+  const payload = verifyToken(token);
+  if (payload) {
+    if (payload.role === 'admin' && payload.id === 'usr_admin') {
+      return {
+        id: 'usr_admin',
+        name: 'Store Administrator',
+        email: payload.email,
+        salt: '',
+        passwordHash: '',
+        role: 'admin',
+        status: 'approved',
+        createdAt: new Date().toISOString(),
+      };
+    }
+
+    const user = await db.getUserById(payload.id);
+    return user || null;
   }
 
-  const user = db.getUserById(payload.id);
-  return user || null;
+  // 2. Verify Firebase ID token from Google Sign-In
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    const email = (decoded.email || '').toLowerCase();
+    const displayName = decoded.name || (email ? email.split('@')[0] : 'Google User');
+    const role = email === OWNER_ADMIN_EMAIL ? 'admin' : 'customer';
+
+    return await db.upsertFirebaseUser({
+      uid: decoded.uid,
+      email: email || `${decoded.uid}@firebase.local`,
+      name: displayName,
+      role,
+    });
+  } catch {
+    return null;
+  }
 }

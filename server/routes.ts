@@ -8,7 +8,7 @@ import {
   timingSafeStringEqual,
   verifyPassword,
 } from './auth.ts';
-import { db } from './db.ts';
+import { db, getActiveStorageMode } from './db.ts';
 import {
   sendAccountApprovedEmail,
   sendAccountRejectedEmail,
@@ -74,59 +74,85 @@ export function createApiRouter() {
   const router = express.Router();
 
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'veromart-api' });
+    res.json({
+      ok: true,
+      service: 'veromart-api',
+      storage: getActiveStorageMode(),
+    });
   });
 
   // --- AUTHENTICATION & ADMIN BOOTSTRAP ---
 
-  router.get('/auth/admin-status', (_req: Request, res: Response) => {
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const claimedCred = db.getAdminCredential();
-    res.json({
-      envManaged: Boolean(envPasscode),
-      claimed: Boolean(envPasscode || claimedCred),
-      adminEmail: claimedCred?.email || 'admin@veromart.in',
-    });
+  router.post('/auth/firebase-session', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
+        return;
+      }
+      res.json({ success: true, user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Session sync failed' });
+    }
   });
 
-  router.post('/auth/admin-claim', (req: Request, res: Response) => {
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    if (envPasscode) {
-      res.status(403).json({ error: 'Admin passcode is managed by environment secrets.' });
-      return;
+  router.get('/auth/admin-status', async (_req: Request, res: Response) => {
+    try {
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      const claimedCred = await db.getAdminCredential();
+      res.json({
+        envManaged: Boolean(envPasscode),
+        claimed: Boolean(envPasscode || claimedCred),
+        adminEmail: claimedCred?.email || 'admin@veromart.in',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load admin status' });
     }
-    if (db.getAdminCredential()) {
-      res.status(409).json({ error: 'Admin account has already been claimed. Please sign in.' });
-      return;
+  });
+
+  router.post('/auth/admin-claim', async (req: Request, res: Response) => {
+    try {
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      if (envPasscode) {
+        res.status(403).json({ error: 'Admin passcode is managed by environment secrets.' });
+        return;
+      }
+      if (await db.getAdminCredential()) {
+        res.status(409).json({ error: 'Admin account has already been claimed. Please sign in.' });
+        return;
+      }
+
+      const email =
+        typeof req.body?.email === 'string' && req.body.email.trim()
+          ? req.body.email.trim().toLowerCase()
+          : 'admin@veromart.in';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (password.length < 6) {
+        res.status(400).json({ error: 'Admin password must be at least 6 characters.' });
+        return;
+      }
+
+      const { salt, hash } = hashPassword(password);
+      await db.setAdminCredential({
+        email,
+        salt,
+        passwordHash: hash,
+        claimedAt: new Date().toISOString(),
+      });
+
+      const adminUser = {
+        id: 'usr_admin',
+        name: 'Store Administrator',
+        email,
+        role: 'admin' as const,
+        status: 'approved' as const,
+        createdAt: new Date().toISOString(),
+      };
+      const token = generateToken(adminUser);
+      res.status(201).json({ success: true, token, user: adminUser });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Admin setup failed' });
     }
-
-    const email = typeof req.body?.email === 'string' && req.body.email.trim()
-      ? req.body.email.trim().toLowerCase()
-      : 'admin@veromart.in';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Admin password must be at least 6 characters.' });
-      return;
-    }
-
-    const { salt, hash } = hashPassword(password);
-    db.setAdminCredential({
-      email,
-      salt,
-      passwordHash: hash,
-      claimedAt: new Date().toISOString(),
-    });
-
-    const adminUser = {
-      id: 'usr_admin',
-      name: 'Store Administrator',
-      email,
-      role: 'admin' as const,
-      status: 'approved' as const,
-      createdAt: new Date().toISOString(),
-    };
-    const token = generateToken(adminUser);
-    res.status(201).json({ success: true, token, user: adminUser });
   });
 
   router.post('/auth/register', async (req: Request, res: Response) => {
@@ -142,7 +168,7 @@ export function createApiRouter() {
         return;
       }
 
-      if (db.getUserByEmail(email) || email === 'admin@veromart.in') {
+      if ((await db.getUserByEmail(email)) || email === 'admin@veromart.in') {
         res.status(409).json({ error: 'An account with this email already exists.' });
         return;
       }
@@ -152,6 +178,7 @@ export function createApiRouter() {
 
       const newUser: User = {
         id: `usr_${crypto.randomUUID().slice(0, 8)}`,
+        uid: null,
         name,
         email,
         salt,
@@ -171,15 +198,15 @@ export function createApiRouter() {
         createdAt: new Date().toISOString(),
       };
 
-      db.addUser(newUser);
-      const emailRecord = await sendRegistrationPendingEmail(newUser);
-      const token = generateToken(newUser);
+      const saved = await db.addUser(newUser);
+      const emailRecord = await sendRegistrationPendingEmail(saved);
+      const token = generateToken(saved);
 
       res.status(201).json({
         success: true,
         message: 'Registration received! Account is waiting for administrator approval.',
         token,
-        user: sanitizeUser(newUser),
+        user: sanitizeUser(saved),
         emailSent: emailRecord,
       });
     } catch (err) {
@@ -187,105 +214,125 @@ export function createApiRouter() {
     }
   });
 
-  router.post('/auth/login', (req: Request, res: Response) => {
-    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  router.post('/auth/login', async (req: Request, res: Response) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!email || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
-      return;
-    }
-
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const claimedCred = db.getAdminCredential();
-    const isAdminEmail =
-      email === 'admin@veromart.in' ||
-      email === 'admin@store.com' ||
-      (claimedCred && email === claimedCred.email.toLowerCase());
-
-    if (isAdminEmail) {
-      let validAdmin = false;
-      if (envPasscode) {
-        validAdmin = timingSafeStringEqual(password, envPasscode);
-      } else if (claimedCred) {
-        validAdmin = verifyPassword(password, claimedCred.salt, claimedCred.passwordHash);
-      } else {
-        res.status(403).json({
-          error: 'Admin password has not been claimed yet. Use the Admin Setup tab to claim it first.',
-        });
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
         return;
       }
 
-      if (!validAdmin) {
-        res.status(401).json({ error: 'Invalid administrator credentials.' });
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      const claimedCred = await db.getAdminCredential();
+      const isAdminEmail =
+        email === 'admin@veromart.in' ||
+        email === 'admin@store.com' ||
+        (claimedCred && email === claimedCred.email.toLowerCase());
+
+      if (isAdminEmail) {
+        let validAdmin = false;
+        if (envPasscode) {
+          validAdmin = timingSafeStringEqual(password, envPasscode);
+        } else if (claimedCred) {
+          validAdmin = verifyPassword(password, claimedCred.salt, claimedCred.passwordHash);
+        } else {
+          res.status(403).json({
+            error: 'Admin password has not been claimed yet. Use the Admin Setup tab to claim it first.',
+          });
+          return;
+        }
+
+        if (!validAdmin) {
+          res.status(401).json({ error: 'Invalid administrator credentials.' });
+          return;
+        }
+
+        const adminUser = {
+          id: 'usr_admin',
+          name: 'Store Administrator',
+          email: claimedCred?.email || email,
+          role: 'admin' as const,
+          status: 'approved' as const,
+          createdAt: new Date().toISOString(),
+        };
+        const token = generateToken(adminUser);
+        res.json({ success: true, token, user: adminUser });
         return;
       }
 
-      const adminUser = {
-        id: 'usr_admin',
-        name: 'Store Administrator',
-        email: claimedCred?.email || email,
-        role: 'admin' as const,
-        status: 'approved' as const,
-        createdAt: new Date().toISOString(),
-      };
-      const token = generateToken(adminUser);
-      res.json({ success: true, token, user: adminUser });
-      return;
-    }
+      const user = await db.getUserByEmail(email);
+      if (!user || !verifyPassword(password, user.salt, user.passwordHash)) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-    const user = db.getUserByEmail(email);
-    if (!user || !verifyPassword(password, user.salt, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
+      const token = generateToken(user);
+      res.json({ success: true, token, user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Sign in failed' });
     }
-
-    const token = generateToken(user);
-    res.json({ success: true, token, user: sanitizeUser(user) });
   });
 
-  router.post('/auth/demo-login', (req: Request, res: Response) => {
-    const account = typeof req.body?.account === 'string' ? req.body.account : 'john';
-    const targetEmail = account === 'alice' ? 'alice@example.com' : 'john@example.com';
-    const user = db.getUserByEmail(targetEmail);
-    if (!user || user.role === 'admin') {
-      res.status(404).json({ error: 'Demo customer account not available.' });
-      return;
+  router.post('/auth/demo-login', async (req: Request, res: Response) => {
+    try {
+      const account = typeof req.body?.account === 'string' ? req.body.account : 'john';
+      const targetEmail = account === 'alice' ? 'alice@example.com' : 'john@example.com';
+      const user = await db.getUserByEmail(targetEmail);
+      if (!user || user.role === 'admin') {
+        res.status(404).json({ error: 'Demo customer account not available.' });
+        return;
+      }
+      const token = generateToken(user);
+      res.json({ success: true, token, user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Demo login failed' });
     }
-    const token = generateToken(user);
-    res.json({ success: true, token, user: sanitizeUser(user) });
   });
 
-  router.get('/auth/me', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user) {
-      res.status(401).json({ error: 'Not authenticated' });
-      return;
+  router.get('/auth/me', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.status(401).json({ error: 'Not authenticated' });
+        return;
+      }
+      res.json({ user: sanitizeUser(user) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Auth check failed' });
     }
-    res.json({ user: sanitizeUser(user) });
   });
 
   router.get('/auth/verify-token', async (req: Request, res: Response) => {
-    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-    if (!token) {
-      res.status(400).send('<h2>Missing verification token.</h2>');
-      return;
+    try {
+      const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+      if (!token) {
+        res.status(400).send('<h2>Missing verification token.</h2>');
+        return;
+      }
+      const user = await db.getUserByToken(token);
+      if (!user) {
+        res.status(404).send('<h2>Invalid or expired verification token.</h2>');
+        return;
+      }
+      const updated = await db.updateUser(user.id, {
+        status: 'approved',
+        verifiedAt: new Date().toISOString(),
+        verificationToken: null,
+        rejectionReason: null,
+      });
+      if (updated) {
+        await sendAccountApprovedEmail(updated, getBaseUrl(req));
+      }
+      res.json({
+        success: true,
+        message: 'Email verified and account approved.',
+        user: updated ? sanitizeUser(updated) : null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Verification failed' });
     }
-    const user = db.getUserByToken(token);
-    if (!user) {
-      res.status(404).send('<h2>Invalid or expired verification token.</h2>');
-      return;
-    }
-    const updated = db.updateUser(user.id, {
-      status: 'approved',
-      verifiedAt: new Date().toISOString(),
-      verificationToken: null,
-      rejectionReason: null,
-    });
-    if (updated) {
-      await sendAccountApprovedEmail(updated, getBaseUrl(req));
-    }
-    res.json({ success: true, message: 'Email verified and account approved.', user: updated ? sanitizeUser(updated) : null });
   });
 
   // --- LOCATION & PINCODE ---
@@ -333,72 +380,83 @@ export function createApiRouter() {
 
   // --- CATALOG: CATEGORIES & PRODUCTS ---
 
-  router.get('/categories', (_req: Request, res: Response) => {
-    const cats = db.getCategories();
-    const prods = db.getProducts();
-    res.json({
-      categories: cats.map((c) => ({
-        ...c,
-        itemCount: prods.filter((p) => p.categoryId === c.id).length,
-      })),
-    });
+  router.get('/categories', async (_req: Request, res: Response) => {
+    try {
+      const [cats, prods] = await Promise.all([db.getCategories(), db.getProducts()]);
+      res.json({
+        categories: cats.map((c) => ({
+          ...c,
+          itemCount: prods.filter((p) => p.categoryId === c.id).length,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load categories' });
+    }
   });
 
-  router.get('/products', (req: Request, res: Response) => {
-    let prods = [...db.getProducts()];
-    const category = typeof req.query.category === 'string' ? req.query.category.toLowerCase().trim() : '';
-    const search = typeof req.query.search === 'string' ? req.query.search.toLowerCase().trim() : '';
-    const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy : '';
-    const maxPrice = typeof req.query.maxPrice === 'string' ? parseFloat(req.query.maxPrice) : NaN;
-    const minPrice = typeof req.query.minPrice === 'string' ? parseFloat(req.query.minPrice) : NaN;
+  router.get('/products', async (req: Request, res: Response) => {
+    try {
+      let prods = await db.getProducts();
+      const category = typeof req.query.category === 'string' ? req.query.category.toLowerCase().trim() : '';
+      const search = typeof req.query.search === 'string' ? req.query.search.toLowerCase().trim() : '';
+      const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy : '';
+      const maxPrice = typeof req.query.maxPrice === 'string' ? parseFloat(req.query.maxPrice) : NaN;
+      const minPrice = typeof req.query.minPrice === 'string' ? parseFloat(req.query.minPrice) : NaN;
 
-    if (category && category !== 'all') {
-      prods = prods.filter((p) => {
-        const pCatId = p.categoryId.toLowerCase();
-        const pCatName = p.categoryName.toLowerCase();
-        const pName = p.name.toLowerCase();
-        if (pCatId === category || pCatId === `cat_${category}` || pCatName.includes(category)) return true;
-        if (category === 'shoes' || category === 'footwear') {
-          return pName.includes('shoe') || pName.includes('walker') || pName.includes('sneaker');
-        }
-        if (category === 'tshirt' || category === 'polos') {
-          return pName.includes('shirt') || pName.includes('hoodie') || pName.includes('tee');
-        }
-        return false;
-      });
-    }
-
-    if (search) {
-      const terms = search.split(/\s+/).filter(Boolean);
-      prods = prods.filter((p) => {
-        const text = `${p.name} ${p.description} ${p.categoryName} ${p.specs.join(' ')}`.toLowerCase();
-        if (text.includes(search)) return true;
-        return terms.every((term) => {
-          if (text.includes(term)) return true;
-          if (term.endsWith('s') && term.length > 3 && text.includes(term.slice(0, -1))) return true;
-          return text.includes(`${term}s`);
+      if (category && category !== 'all') {
+        prods = prods.filter((p) => {
+          const pCatId = p.categoryId.toLowerCase();
+          const pCatName = p.categoryName.toLowerCase();
+          const pName = p.name.toLowerCase();
+          if (pCatId === category || pCatId === `cat_${category}` || pCatName.includes(category)) return true;
+          if (category === 'shoes' || category === 'footwear') {
+            return pName.includes('shoe') || pName.includes('walker') || pName.includes('sneaker');
+          }
+          if (category === 'tshirt' || category === 'polos') {
+            return pName.includes('shirt') || pName.includes('hoodie') || pName.includes('tee');
+          }
+          return false;
         });
-      });
+      }
+
+      if (search) {
+        const terms = search.split(/\s+/).filter(Boolean);
+        prods = prods.filter((p) => {
+          const text = `${p.name} ${p.description} ${p.categoryName} ${p.specs.join(' ')}`.toLowerCase();
+          if (text.includes(search)) return true;
+          return terms.every((term) => {
+            if (text.includes(term)) return true;
+            if (term.endsWith('s') && term.length > 3 && text.includes(term.slice(0, -1))) return true;
+            return text.includes(`${term}s`);
+          });
+        });
+      }
+
+      if (!Number.isNaN(maxPrice)) prods = prods.filter((p) => p.price <= maxPrice);
+      if (!Number.isNaN(minPrice)) prods = prods.filter((p) => p.price >= minPrice);
+
+      if (sortBy === 'price_asc') prods.sort((a, b) => a.price - b.price);
+      else if (sortBy === 'price_desc') prods.sort((a, b) => b.price - a.price);
+      else if (sortBy === 'rating') prods.sort((a, b) => b.rating - a.rating);
+      else if (sortBy === 'featured') prods.sort((a, b) => Number(b.featured) - Number(a.featured));
+
+      res.json({ products: prods });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load products' });
     }
-
-    if (!Number.isNaN(maxPrice)) prods = prods.filter((p) => p.price <= maxPrice);
-    if (!Number.isNaN(minPrice)) prods = prods.filter((p) => p.price >= minPrice);
-
-    if (sortBy === 'price_asc') prods.sort((a, b) => a.price - b.price);
-    else if (sortBy === 'price_desc') prods.sort((a, b) => b.price - a.price);
-    else if (sortBy === 'rating') prods.sort((a, b) => b.rating - a.rating);
-    else if (sortBy === 'featured') prods.sort((a, b) => Number(b.featured) - Number(a.featured));
-
-    res.json({ products: prods });
   });
 
-  router.get('/products/:id', (req: Request, res: Response) => {
-    const prod = db.getProductById(String(req.params.id));
-    if (!prod) {
-      res.status(404).json({ error: 'Product not found' });
-      return;
+  router.get('/products/:id', async (req: Request, res: Response) => {
+    try {
+      const prod = await db.getProductById(String(req.params.id));
+      if (!prod) {
+        res.status(404).json({ error: 'Product not found' });
+        return;
+      }
+      res.json({ product: prod, reviews: await db.getReviews(prod.id) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load product' });
     }
-    res.json({ product: prod, reviews: db.getReviews(prod.id) });
   });
 
   // --- COUPONS ---
@@ -430,14 +488,14 @@ export function createApiRouter() {
 
   router.post('/orders/place', async (req: Request, res: Response) => {
     try {
-      const user = authenticate(req);
+      const user = await authenticate(req);
       if (!user) {
         res.status(401).json({ error: 'Please sign in to place an order.' });
         return;
       }
       if (user.status !== 'approved') {
         res.status(403).json({
-          error: 'Your account is pending administrator approval. Approve it from Admin Panel or sign in as a verified customer.',
+          error: 'Your account is pending administrator approval. Approve it from Admin Panel or sign in with Google / Verified Buyer.',
         });
         return;
       }
@@ -456,7 +514,7 @@ export function createApiRouter() {
           res.status(400).json({ error: 'Invalid item quantity in cart.' });
           return;
         }
-        const product = db.getProductById(productId);
+        const product = await db.getProductById(productId);
         if (!product) {
           res.status(404).json({ error: 'One or more products are no longer available.' });
           return;
@@ -499,10 +557,11 @@ export function createApiRouter() {
       const tax = parseFloat((discountedSubtotal * 0.18).toFixed(2));
       const totalAmount = parseFloat((discountedSubtotal + shippingFee + tax).toFixed(2));
 
-      // Decrement stock
       for (const item of verifiedItems) {
-        const p = db.getProductById(item.productId)!;
-        db.updateProduct(item.productId, { stock: p.stock - item.quantity });
+        const p = await db.getProductById(item.productId);
+        if (p) {
+          await db.updateProduct(item.productId, { stock: p.stock - item.quantity });
+        }
       }
 
       const paymentId = `PAY-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -530,7 +589,7 @@ export function createApiRouter() {
         status: 'success',
         createdAt: new Date().toISOString(),
       };
-      db.addPayment(payment);
+      await db.addPayment(payment);
 
       const addr = req.body?.shippingAddress || {};
       const order: Order = {
@@ -579,7 +638,7 @@ export function createApiRouter() {
         updatedAt: new Date().toISOString(),
       };
 
-      db.addOrder(order);
+      await db.addOrder(order);
       await sendOrderConfirmationEmail(order);
 
       res.status(201).json({ success: true, order, payment });
@@ -588,500 +647,585 @@ export function createApiRouter() {
     }
   });
 
-  router.get('/orders', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user) {
-      res.json({ orders: [] });
-      return;
+  router.get('/orders', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.json({ orders: [] });
+        return;
+      }
+      const ordersList = user.role === 'admin' ? await db.getOrders() : await db.getOrdersByCustomer(user.id);
+      res.json({ orders: ordersList });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch orders' });
     }
-    const orders = user.role === 'admin' ? db.getOrders() : db.getOrdersByCustomer(user.id);
-    res.json({ orders });
   });
 
-  router.get('/orders/track/:id', (req: Request, res: Response) => {
-    const order = db.getOrderById(String(req.params.id).trim().toUpperCase());
-    if (!order) {
-      res.status(404).json({ error: 'Order ID not found. Try ORD-9821 or check your Orders list.' });
-      return;
+  router.get('/orders/track/:id', async (req: Request, res: Response) => {
+    try {
+      const order = await db.getOrderById(String(req.params.id).trim().toUpperCase());
+      if (!order) {
+        res.status(404).json({ error: 'Order ID not found. Try ORD-9821 or check your Orders list.' });
+        return;
+      }
+      res.json({
+        order: {
+          id: order.id,
+          orderStatus: order.orderStatus,
+          trackingNumber: order.trackingNumber,
+          deliveryPartner: order.deliveryPartner,
+          trackingHistory: order.trackingHistory,
+          items: order.items,
+          totalAmount: order.totalAmount,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Tracking lookup failed' });
     }
-    res.json({
-      order: {
-        id: order.id,
-        orderStatus: order.orderStatus,
-        trackingNumber: order.trackingNumber,
-        deliveryPartner: order.deliveryPartner,
-        trackingHistory: order.trackingHistory,
-        items: order.items,
-        totalAmount: order.totalAmount,
-        createdAt: order.createdAt,
-        updatedAt: order.updatedAt,
-      },
-    });
   });
 
   router.post('/orders/:id/cancel', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const order = db.getOrderById(String(req.params.id));
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (user.role !== 'admin' && order.customerId !== user.id) {
-      res.status(403).json({ error: 'Not authorized to cancel this order.' });
-      return;
-    }
-    if (order.orderStatus === 'cancelled' || order.orderStatus === 'delivered') {
-      res.status(400).json({ error: `Cannot cancel an order that is already ${order.orderStatus}.` });
-      return;
-    }
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.status(401).json({ error: 'Sign in required.' });
+        return;
+      }
+      const order = await db.getOrderById(String(req.params.id));
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      if (user.role !== 'admin' && order.customerId !== user.id) {
+        res.status(403).json({ error: 'Not authorized to cancel this order.' });
+        return;
+      }
+      if (order.orderStatus === 'cancelled' || order.orderStatus === 'delivered') {
+        res.status(400).json({ error: `Cannot cancel an order that is already ${order.orderStatus}.` });
+        return;
+      }
 
-    for (const item of order.items) {
-      const p = db.getProductById(item.productId);
-      if (p) db.updateProduct(item.productId, { stock: p.stock + item.quantity });
-    }
+      for (const item of order.items) {
+        const p = await db.getProductById(item.productId);
+        if (p) await db.updateProduct(item.productId, { stock: p.stock + item.quantity });
+      }
 
-    const updated = db.updateOrder(order.id, {
-      orderStatus: 'cancelled',
-      paymentStatus: 'refunded',
-      updatedAt: new Date().toISOString(),
-      trackingHistory: [
-        ...order.trackingHistory,
-        {
-          status: 'cancelled',
-          timestamp: new Date().toISOString(),
-          note: 'Order cancelled and inventory restored. Refund initiated.',
-          location: 'VeroMart System',
-        },
-      ],
-    });
-    if (order.paymentId) db.updatePayment(order.paymentId, { status: 'refunded' });
-    if (updated) await sendOrderCancellationEmail(updated);
-    res.json({ success: true, order: updated });
+      const updated = await db.updateOrder(order.id, {
+        orderStatus: 'cancelled',
+        paymentStatus: 'refunded',
+        updatedAt: new Date().toISOString(),
+        trackingHistory: [
+          ...order.trackingHistory,
+          {
+            status: 'cancelled',
+            timestamp: new Date().toISOString(),
+            note: 'Order cancelled and inventory restored. Refund initiated.',
+            location: 'VeroMart System',
+          },
+        ],
+      });
+      if (order.paymentId) await db.updatePayment(order.paymentId, { status: 'refunded' });
+      if (updated) await sendOrderCancellationEmail(updated);
+      res.json({ success: true, order: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to cancel order' });
+    }
   });
 
   router.post('/orders/:id/return', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const order = db.getOrderById(String(req.params.id));
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    if (user.role !== 'admin' && order.customerId !== user.id) {
-      res.status(403).json({ error: 'Not authorized to request return for this order.' });
-      return;
-    }
-
-    const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
-      ? req.body.reason.trim()
-      : 'Product issue / not as expected';
-    const resolution = req.body?.resolution === 'replace' ? 'replace' : 'refund';
-    const pickupSlot =
-      typeof req.body?.pickupSlot === 'string' && req.body.pickupSlot.trim()
-        ? req.body.pickupSlot.trim()
-        : 'Tomorrow, 10:00 AM - 2:00 PM';
-
-    const returnId = `RET-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const returnInfo = {
-      returnId,
-      orderId: order.id,
-      reason,
-      resolution: resolution as 'refund' | 'replace',
-      comments: typeof req.body?.comments === 'string' ? req.body.comments.trim() : '',
-      pickupSlot,
-      pickupAddress: order.shippingAddress,
-      refundAmount: order.totalAmount,
-      status: 'return_approved',
-      requestedAt: new Date().toISOString(),
-    };
-
-    const updated = db.updateOrder(order.id, {
-      orderStatus: 'return_in_progress',
-      returnInfo,
-      updatedAt: new Date().toISOString(),
-      trackingHistory: [
-        ...order.trackingHistory,
-        {
-          status: 'return_initiated',
-          timestamp: new Date().toISOString(),
-          note: `Return #${returnId} scheduled (${resolution}). Reason: ${reason}`,
-          location: 'VeroMart Return Desk',
-        },
-      ],
-    });
-
-    if (updated) {
-      if (resolution === 'refund') {
-        await sendRefundConfirmationEmail(updated, {
-          amount: updated.totalAmount,
-          reason,
-          refundId: returnId,
-        });
-      } else {
-        await sendReturnConfirmationEmail(updated, returnInfo);
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.status(401).json({ error: 'Sign in required.' });
+        return;
       }
-    }
+      const order = await db.getOrderById(String(req.params.id));
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      if (user.role !== 'admin' && order.customerId !== user.id) {
+        res.status(403).json({ error: 'Not authorized to request return for this order.' });
+        return;
+      }
 
-    res.json({ success: true, returnRecord: returnInfo, order: updated });
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Product issue / not as expected';
+      const resolution = req.body?.resolution === 'replace' ? 'replace' : 'refund';
+      const pickupSlot =
+        typeof req.body?.pickupSlot === 'string' && req.body.pickupSlot.trim()
+          ? req.body.pickupSlot.trim()
+          : 'Tomorrow, 10:00 AM - 2:00 PM';
+
+      const returnId = `RET-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const returnInfo = {
+        returnId,
+        orderId: order.id,
+        reason,
+        resolution: resolution as 'refund' | 'replace',
+        comments: typeof req.body?.comments === 'string' ? req.body.comments.trim() : '',
+        pickupSlot,
+        pickupAddress: order.shippingAddress,
+        refundAmount: order.totalAmount,
+        status: 'return_approved',
+        requestedAt: new Date().toISOString(),
+      };
+
+      const updated = await db.updateOrder(order.id, {
+        orderStatus: 'return_in_progress',
+        returnInfo,
+        updatedAt: new Date().toISOString(),
+        trackingHistory: [
+          ...order.trackingHistory,
+          {
+            status: 'return_initiated',
+            timestamp: new Date().toISOString(),
+            note: `Return #${returnId} scheduled (${resolution}). Reason: ${reason}`,
+            location: 'VeroMart Return Desk',
+          },
+        ],
+      });
+
+      if (updated) {
+        if (resolution === 'refund') {
+          await sendRefundConfirmationEmail(updated, {
+            amount: updated.totalAmount,
+            reason,
+            refundId: returnId,
+          });
+        } else {
+          await sendReturnConfirmationEmail(updated, returnInfo);
+        }
+      }
+
+      res.json({ success: true, returnRecord: returnInfo, order: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Return request failed' });
+    }
   });
 
   // --- REVIEWS ---
 
-  router.get('/reviews', (req: Request, res: Response) => {
-    const productId = typeof req.query.productId === 'string' ? req.query.productId : null;
-    res.json({ reviews: db.getReviews(productId) });
+  router.get('/reviews', async (req: Request, res: Response) => {
+    try {
+      const productId = typeof req.query.productId === 'string' ? req.query.productId : null;
+      res.json({ reviews: await db.getReviews(productId) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load reviews' });
+    }
   });
 
-  router.post('/reviews', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user) {
-      res.status(401).json({ error: 'Please sign in to submit a review.' });
-      return;
-    }
-    const productId = typeof req.body?.productId === 'string' ? req.body.productId : '';
-    const rating = Math.min(5, Math.max(1, parseInt(String(req.body?.rating || 5), 10) || 5));
-    const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
+  router.post('/reviews', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user) {
+        res.status(401).json({ error: 'Please sign in to submit a review.' });
+        return;
+      }
+      const productId = typeof req.body?.productId === 'string' ? req.body.productId : '';
+      const rating = Math.min(5, Math.max(1, parseInt(String(req.body?.rating || 5), 10) || 5));
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment.trim() : '';
 
-    if (!productId || !db.getProductById(productId) || !comment) {
-      res.status(400).json({ error: 'Valid product and review comment are required.' });
-      return;
-    }
+      if (!productId || !(await db.getProductById(productId)) || !comment) {
+        res.status(400).json({ error: 'Valid product and review comment are required.' });
+        return;
+      }
 
-    const review: Review = {
-      id: `rev_${crypto.randomUUID().slice(0, 8)}`,
-      productId,
-      customerId: user.id,
-      customerName: user.name,
-      rating,
-      comment,
-      verifiedPurchase: true,
-      createdAt: new Date().toISOString(),
-    };
-    db.addReview(review);
-    res.status(201).json({ success: true, review });
+      const review: Review = {
+        id: `rev_${crypto.randomUUID().slice(0, 8)}`,
+        productId,
+        customerId: user.id,
+        customerName: user.name,
+        rating,
+        comment,
+        verifiedPurchase: true,
+        createdAt: new Date().toISOString(),
+      };
+      await db.addReview(review);
+      res.status(201).json({ success: true, review });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to publish review' });
+    }
   });
 
   // --- MAILBOX INSPECTOR ---
 
-  router.get('/emails', (_req: Request, res: Response) => {
-    res.json({ emails: db.getEmails() });
+  router.get('/emails', async (_req: Request, res: Response) => {
+    try {
+      res.json({ emails: await db.getEmails() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch emails' });
+    }
   });
 
   // --- ADMIN ROUTES (STRICTLY ROLE-GATED) ---
 
-  router.get('/admin/customers', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.get('/admin/customers', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const customers = (await db.getUsers())
+        .filter((u) => u.role === 'customer')
+        .map(sanitizeUser);
+      res.json({ customers });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load customers' });
     }
-    const customers = db
-      .getUsers()
-      .filter((u) => u.role === 'customer')
-      .map(sanitizeUser);
-    res.json({ customers });
   });
 
   router.post('/admin/customers/:id/approve', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const target = await db.getUserById(String(req.params.id));
+      if (!target) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const updated = await db.updateUser(target.id, {
+        status: 'approved',
+        verifiedAt: new Date().toISOString(),
+        rejectionReason: null,
+      });
+      const emailSent = updated ? await sendAccountApprovedEmail(updated, getBaseUrl(req)) : null;
+      res.json({
+        success: true,
+        message: `Approved ${target.name}. Activation email dispatched.`,
+        customer: updated ? sanitizeUser(updated) : null,
+        emailSent,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Approval failed' });
     }
-    const target = db.getUserById(String(req.params.id));
-    if (!target) {
-      res.status(404).json({ error: 'Customer not found.' });
-      return;
-    }
-    const updated = db.updateUser(target.id, {
-      status: 'approved',
-      verifiedAt: new Date().toISOString(),
-      rejectionReason: null,
-    });
-    const emailSent = updated ? await sendAccountApprovedEmail(updated, getBaseUrl(req)) : null;
-    res.json({
-      success: true,
-      message: `Approved ${target.name}. Activation email dispatched.`,
-      customer: updated ? sanitizeUser(updated) : null,
-      emailSent,
-    });
   });
 
   router.post('/admin/customers/:id/reject', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const target = await db.getUserById(String(req.params.id));
+      if (!target) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Account details failed verification.';
+      const updated = await db.updateUser(target.id, { status: 'rejected', rejectionReason: reason });
+      if (updated) await sendAccountRejectedEmail(updated, reason);
+      res.json({ success: true, customer: updated ? sanitizeUser(updated) : null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Reject failed' });
     }
-    const target = db.getUserById(String(req.params.id));
-    if (!target) {
-      res.status(404).json({ error: 'Customer not found.' });
-      return;
-    }
-    const reason =
-      typeof req.body?.reason === 'string' && req.body.reason.trim()
-        ? req.body.reason.trim()
-        : 'Account details failed verification.';
-    const updated = db.updateUser(target.id, { status: 'rejected', rejectionReason: reason });
-    if (updated) await sendAccountRejectedEmail(updated, reason);
-    res.json({ success: true, customer: updated ? sanitizeUser(updated) : null });
   });
 
   router.post('/admin/customers/:id/send-verification-email', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const target = await db.getUserById(String(req.params.id));
+      if (!target) {
+        res.status(404).json({ error: 'Customer not found.' });
+        return;
+      }
+      const token = target.verificationToken || `tok_${crypto.randomBytes(20).toString('hex')}`;
+      await db.updateUser(target.id, { verificationToken: token });
+      const emailSent = await sendVerificationTokenLinkEmail(target, token, getBaseUrl(req));
+      res.json({ success: true, message: 'Verification link email sent.', emailSent });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send email' });
     }
-    const target = db.getUserById(String(req.params.id));
-    if (!target) {
-      res.status(404).json({ error: 'Customer not found.' });
-      return;
-    }
-    const token = target.verificationToken || `tok_${crypto.randomBytes(20).toString('hex')}`;
-    db.updateUser(target.id, { verificationToken: token });
-    const emailSent = await sendVerificationTokenLinkEmail(target, token, getBaseUrl(req));
-    res.json({ success: true, message: 'Verification link email sent.', emailSent });
   });
 
-  router.delete('/admin/customers/:id', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.delete('/admin/customers/:id', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      await db.deleteUser(String(req.params.id));
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Delete failed' });
     }
-    db.deleteUser(String(req.params.id));
-    res.json({ success: true });
   });
 
-  router.post('/admin/products', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
-    }
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const price = parseFloat(String(req.body?.price || 0));
-    const stock = parseInt(String(req.body?.stock || 0), 10);
-    const categoryId = typeof req.body?.categoryId === 'string' ? req.body.categoryId : 'cat_electronics';
+  router.post('/admin/products', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const price = parseFloat(String(req.body?.price || 0));
+      const stock = parseInt(String(req.body?.stock || 0), 10);
+      const categoryId = typeof req.body?.categoryId === 'string' ? req.body.categoryId : 'cat_electronics';
 
-    if (!name || !Number.isFinite(price) || price <= 0) {
-      res.status(400).json({ error: 'Product name and valid positive price are required.' });
-      return;
-    }
+      if (!name || !Number.isFinite(price) || price <= 0) {
+        res.status(400).json({ error: 'Product name and valid positive price are required.' });
+        return;
+      }
 
-    const cat = db.getCategoryById(categoryId);
-    const newProduct: Product = {
-      id: `prod_${crypto.randomUUID().slice(0, 8)}`,
-      name,
-      categoryId,
-      categoryName: cat ? cat.name : 'General',
-      price,
-      mrp: Math.round(price * 1.25),
-      stock: Number.isFinite(stock) && stock >= 0 ? stock : 10,
-      description: typeof req.body?.description === 'string' ? req.body.description.trim() : '',
-      rating: 5.0,
-      reviewCount: 0,
-      featured: Boolean(req.body?.featured),
-      image: isSafeImageUrl(req.body?.image),
-      visualKey: cat?.slug || 'electronics',
-      specs: Array.isArray(req.body?.specs)
-        ? req.body.specs.map((s: unknown) => String(s).trim()).filter(Boolean)
-        : [],
-      createdAt: new Date().toISOString(),
-    };
-    db.addProduct(newProduct);
-    res.status(201).json({ success: true, product: newProduct });
+      const cat = await db.getCategoryById(categoryId);
+      const newProduct: Product = {
+        id: `prod_${crypto.randomUUID().slice(0, 8)}`,
+        name,
+        categoryId,
+        categoryName: cat ? cat.name : 'General',
+        price,
+        mrp: Math.round(price * 1.25),
+        stock: Number.isFinite(stock) && stock >= 0 ? stock : 10,
+        description: typeof req.body?.description === 'string' ? req.body.description.trim() : '',
+        rating: 5.0,
+        reviewCount: 0,
+        featured: Boolean(req.body?.featured),
+        image: isSafeImageUrl(req.body?.image),
+        visualKey: cat?.slug || 'electronics',
+        specs: Array.isArray(req.body?.specs)
+          ? req.body.specs.map((s: unknown) => String(s).trim()).filter(Boolean)
+          : [],
+      };
+      const saved = await db.addProduct(newProduct);
+      res.status(201).json({ success: true, product: saved });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Product creation failed' });
+    }
   });
 
-  router.patch('/admin/products/:id', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
-    }
-    const id = String(req.params.id);
-    const existing = db.getProductById(id);
-    if (!existing) {
-      res.status(404).json({ error: 'Product not found.' });
-      return;
-    }
-    const updates: Partial<Product> = {};
-    if (typeof req.body?.name === 'string' && req.body.name.trim()) updates.name = req.body.name.trim();
-    if (req.body?.price !== undefined && Number(req.body.price) > 0) updates.price = Number(req.body.price);
-    if (req.body?.stock !== undefined && Number(req.body.stock) >= 0) {
-      updates.stock = parseInt(String(req.body.stock), 10);
-    }
-    if (typeof req.body?.description === 'string') updates.description = req.body.description.trim();
-    if (req.body?.featured !== undefined) updates.featured = Boolean(req.body.featured);
+  router.patch('/admin/products/:id', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const id = String(req.params.id);
+      const existing = await db.getProductById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Product not found.' });
+        return;
+      }
+      const updates: Partial<Product> = {};
+      if (typeof req.body?.name === 'string' && req.body.name.trim()) updates.name = req.body.name.trim();
+      if (req.body?.price !== undefined && Number(req.body.price) > 0) updates.price = Number(req.body.price);
+      if (req.body?.stock !== undefined && Number(req.body.stock) >= 0) {
+        updates.stock = parseInt(String(req.body.stock), 10);
+      }
+      if (typeof req.body?.description === 'string') updates.description = req.body.description.trim();
+      if (req.body?.featured !== undefined) updates.featured = Boolean(req.body.featured);
 
-    const updated = db.updateProduct(id, updates);
-    res.json({ success: true, product: updated });
+      const updated = await db.updateProduct(id, updates);
+      res.json({ success: true, product: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Product update failed' });
+    }
   });
 
-  router.delete('/admin/products/:id', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.delete('/admin/products/:id', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      await db.deleteProduct(String(req.params.id));
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Product deletion failed' });
     }
-    db.deleteProduct(String(req.params.id));
-    res.json({ success: true });
   });
 
-  router.post('/admin/categories', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.post('/admin/categories', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      if (!name) {
+        res.status(400).json({ error: 'Category name is required.' });
+        return;
+      }
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      const newCat = {
+        id: `cat_${slug.replace(/-/g, '_')}`,
+        name,
+        slug,
+        description: typeof req.body?.description === 'string' ? req.body.description.trim() : '',
+      };
+      const saved = await db.addCategory(newCat);
+      res.status(201).json({ success: true, category: saved });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Category creation failed' });
     }
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    if (!name) {
-      res.status(400).json({ error: 'Category name is required.' });
-      return;
-    }
-    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const newCat = {
-      id: `cat_${slug.replace(/-/g, '_')}`,
-      name,
-      slug,
-      description: typeof req.body?.description === 'string' ? req.body.description.trim() : '',
-    };
-    db.addCategory(newCat);
-    res.status(201).json({ success: true, category: newCat });
   });
 
-  router.delete('/admin/categories/:id', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.delete('/admin/categories/:id', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      await db.deleteCategory(String(req.params.id));
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Category deletion failed' });
     }
-    db.deleteCategory(String(req.params.id));
-    res.json({ success: true });
   });
 
   router.post('/admin/orders/:id/status', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
-    }
-    const order = db.getOrderById(String(req.params.id));
-    if (!order) {
-      res.status(404).json({ error: 'Order not found.' });
-      return;
-    }
-    const status = String(req.body?.status || 'processing') as OrderStatus;
-    const note = typeof req.body?.note === 'string' && req.body.note.trim()
-      ? req.body.note.trim()
-      : `Shipment status updated to ${status.replace(/_/g, ' ')}.`;
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const order = await db.getOrderById(String(req.params.id));
+      if (!order) {
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+      const status = String(req.body?.status || 'processing') as OrderStatus;
+      const note =
+        typeof req.body?.note === 'string' && req.body.note.trim()
+          ? req.body.note.trim()
+          : `Shipment status updated to ${status.replace(/_/g, ' ')}.`;
 
-    const updates: Partial<Order> = {
-      orderStatus: status,
-      updatedAt: new Date().toISOString(),
-      trackingHistory: [
-        ...order.trackingHistory,
-        {
-          status,
-          timestamp: new Date().toISOString(),
-          note,
-          location: 'VeroMart Logistics Hub',
-        },
-      ],
-    };
+      const updates: Partial<Order> = {
+        orderStatus: status,
+        updatedAt: new Date().toISOString(),
+        trackingHistory: [
+          ...order.trackingHistory,
+          {
+            status,
+            timestamp: new Date().toISOString(),
+            note,
+            location: 'VeroMart Logistics Hub',
+          },
+        ],
+      };
 
-    if (status === 'cancelled') {
-      updates.paymentStatus = 'refunded';
-      if (order.paymentId) db.updatePayment(order.paymentId, { status: 'refunded' });
-    } else if (status === 'delivered' && order.paymentStatus === 'pending') {
-      updates.paymentStatus = 'completed';
-    }
+      if (status === 'cancelled') {
+        updates.paymentStatus = 'refunded';
+        if (order.paymentId) await db.updatePayment(order.paymentId, { status: 'refunded' });
+      } else if (status === 'delivered' && order.paymentStatus === 'pending') {
+        updates.paymentStatus = 'completed';
+      }
 
-    const updated = db.updateOrder(order.id, updates);
-    if (updated) {
-      if (status === 'cancelled') await sendOrderCancellationEmail(updated);
-      else await sendDeliveryStatusUpdateEmail(updated, status, note);
+      const updated = await db.updateOrder(order.id, updates);
+      if (updated) {
+        if (status === 'cancelled') await sendOrderCancellationEmail(updated);
+        else await sendDeliveryStatusUpdateEmail(updated, status, note);
+      }
+      res.json({ success: true, order: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Order status update failed' });
     }
-    res.json({ success: true, order: updated });
   });
 
-  router.get('/admin/payments', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+  router.get('/admin/payments', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      res.json({ payments: await db.getPayments() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load payments' });
     }
-    res.json({ payments: db.getPayments() });
   });
 
   router.post('/admin/payments/:id/refund', async (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const paymentId = String(req.params.id);
+      const updated = await db.updatePayment(paymentId, { status: 'refunded' });
+      if (!updated) {
+        res.status(404).json({ error: 'Payment record not found.' });
+        return;
+      }
+      const allOrders = await db.getOrders();
+      const order = allOrders.find((o) => o.paymentId === paymentId || o.id === updated.orderId);
+      if (order) {
+        await db.updateOrder(order.id, { paymentStatus: 'refunded', updatedAt: new Date().toISOString() });
+        await sendRefundConfirmationEmail(order, {
+          amount: updated.amount,
+          reason: 'Payment refund processed by store administrator',
+          refundId: updated.id,
+        });
+      }
+      res.json({ success: true, payment: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Refund failed' });
     }
-    const paymentId = String(req.params.id);
-    const updated = db.updatePayment(paymentId, { status: 'refunded' });
-    if (!updated) {
-      res.status(404).json({ error: 'Payment record not found.' });
-      return;
-    }
-    const order = db.getOrders().find((o) => o.paymentId === paymentId || o.id === updated.orderId);
-    if (order) {
-      db.updateOrder(order.id, { paymentStatus: 'refunded', updatedAt: new Date().toISOString() });
-      await sendRefundConfirmationEmail(order, {
-        amount: updated.amount,
-        reason: 'Payment refund processed by store administrator',
-        refundId: updated.id,
-      });
-    }
-    res.json({ success: true, payment: updated });
   });
 
-  router.get('/admin/reports', (req: Request, res: Response) => {
-    const user = authenticate(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({ error: 'Administrator access required.' });
-      return;
-    }
-    const orders = db.getOrders();
-    const customers = db.getUsers().filter((u) => u.role === 'customer');
-    const completed = orders.filter((o) => o.orderStatus !== 'cancelled');
-    const totalRevenue = completed.reduce((sum, o) => sum + o.totalAmount, 0);
+  router.get('/admin/reports', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticate(req);
+      if (!user || user.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required.' });
+        return;
+      }
+      const [allOrders, allUsers, allCats, allProds] = await Promise.all([
+        db.getOrders(),
+        db.getUsers(),
+        db.getCategories(),
+        db.getProducts(),
+      ]);
+      const customers = allUsers.filter((u) => u.role === 'customer');
+      const completed = allOrders.filter((o) => o.orderStatus !== 'cancelled');
+      const totalRevenue = completed.reduce((sum, o) => sum + o.totalAmount, 0);
 
-    const categorySales: Record<string, number> = {};
-    db.getCategories().forEach((c) => {
-      categorySales[c.name] = 0;
-    });
-    completed.forEach((o) => {
-      o.items.forEach((item) => {
-        const prod = db.getProductById(item.productId);
-        const cat = prod?.categoryName || 'General';
-        categorySales[cat] = (categorySales[cat] || 0) + item.price * item.quantity;
+      const categorySales: Record<string, number> = {};
+      allCats.forEach((c) => {
+        categorySales[c.name] = 0;
       });
-    });
+      const prodMap = new Map(allProds.map((p) => [p.id, p]));
+      completed.forEach((o) => {
+        o.items.forEach((item) => {
+          const prod = prodMap.get(item.productId);
+          const cat = prod?.categoryName || 'General';
+          categorySales[cat] = (categorySales[cat] || 0) + item.price * item.quantity;
+        });
+      });
 
-    res.json({
-      totalRevenue: parseFloat(totalRevenue.toFixed(2)),
-      totalOrders: orders.length,
-      completedOrdersCount: completed.length,
-      averageOrderValue: completed.length ? parseFloat((totalRevenue / completed.length).toFixed(2)) : 0,
-      totalCustomers: customers.length,
-      pendingCustomers: customers.filter((u) => u.status === 'pending_approval').length,
-      approvedCustomers: customers.filter((u) => u.status === 'approved').length,
-      categorySales,
-      topProducts: db
-        .getProducts()
-        .slice(0, 5)
-        .map((p, idx) => ({
+      res.json({
+        totalRevenue: parseFloat(totalRevenue.toFixed(2)),
+        totalOrders: allOrders.length,
+        completedOrdersCount: completed.length,
+        averageOrderValue: completed.length ? parseFloat((totalRevenue / completed.length).toFixed(2)) : 0,
+        totalCustomers: customers.length,
+        pendingCustomers: customers.filter((u) => u.status === 'pending_approval').length,
+        approvedCustomers: customers.filter((u) => u.status === 'approved').length,
+        categorySales,
+        topProducts: allProds.slice(0, 5).map((p, idx) => ({
           id: p.id,
           name: p.name,
           categoryName: p.categoryName,
@@ -1089,7 +1233,10 @@ export function createApiRouter() {
           unitsSold: Math.max(3, 14 - idx * 2),
           revenue: p.price * Math.max(3, 14 - idx * 2),
         })),
-    });
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build report' });
+    }
   });
 
   return router;
